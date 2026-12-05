@@ -1,9 +1,9 @@
 (() => {
   "use strict";
-  let angle = 0, lastSrc = "";
+  let angle = 0, lastKey = "", rotated = [], baseW = 0, baseH = 0;
   const saved = new Map();   // parent element -> original inline overflow/clip-path
 
-  // Create the on-screen button first, so the overlay check can ignore it
+  // On-screen button inside a closed shadow root
   const host = document.createElement("div");
   const root = host.attachShadow({ mode: "closed" });
   const btn = document.createElement("button");
@@ -28,33 +28,46 @@
       const x = r.left + r.width / 2, y = r.top + r.height / 2;
       if (x < 0 || y < 0 || x > innerWidth || y > innerHeight) continue;
       const top = document.elementFromPoint(x, y);
-      if (!top || top === host) continue;           // ignore our own button
+      if (!top || top === host) continue;
       seen++;
       const scope = b.parentElement?.parentElement?.parentElement || b;
-      if (scope.contains(top)) return false;        // text box is reachable
+      if (scope.contains(top)) return false;
     }
     return seen ? true : null;
   }
 
-  function viewerMedia() {
-    const cov = overlayCovering();
-    if (cov === false) return null;
+  // All picture layers stacked at one point. Sizes come from getBoundingClientRect
+  // (what is drawn on screen), because WhatsApp stretches small images with CSS.
+  function stackAt(x, y, cov) {
     const vw = innerWidth, vh = innerHeight;
-    let best = null, bestArea = 0;
-    for (const el of document.querySelectorAll('img[src^="blob:"], video[src^="blob:"]')) {
-      const w = el.offsetWidth, h = el.offsetHeight;
+    const group = [];
+    let first = null, fr = null;
+    for (const e of document.elementsFromPoint(x, y)) {
+      if (!/^(IMG|VIDEO|CANVAS)$/.test(e.tagName)) continue;
+      const r = e.getBoundingClientRect();
+      const w = r.width, h = r.height;
       if (Math.max(w, h) < 200) continue;
-      const r = el.getBoundingClientRect();
-      if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) continue;
-      if (cov === null) {                           // fallback: strict size check
-        const cx = (r.left + r.right) / 2;
-        if (Math.max(w, h) < 450) continue;
-        if (h < vh * 0.55 && w < vw * 0.45) continue;
-        if (cx < vw * 0.3 || cx > vw * 0.7) continue;
+      if (!first) {
+        if (cov === null && (Math.max(w, h) < 450 || (h < vh * 0.55 && w < vw * 0.45))) return [];
+        first = e; fr = r; group.push(e);
+        continue;
       }
-      if (w * h > bestArea) { best = el; bestArea = w * h; }
+      if (Math.abs(w - fr.width) <= fr.width * 0.15 && Math.abs(h - fr.height) <= fr.height * 0.15 &&
+          Math.abs(r.left - fr.left) <= fr.width * 0.1 && Math.abs(r.top - fr.top) <= fr.height * 0.1) {
+        group.push(e);
+      }
     }
-    return best;
+    return group;
+  }
+
+  function viewerStack() {
+    const cov = overlayCovering();
+    if (cov === false) return [];
+    for (const f of [0.5, 0.4, 0.6, 0.35, 0.3, 0.7]) {
+      const g = stackAt(innerWidth / 2, innerHeight * f, cov);
+      if (g.length) return g;
+    }
+    return [];
   }
 
   // Let the rotated image extend past its original box
@@ -80,19 +93,44 @@
     saved.clear();
   }
 
+  function resetRotation() {
+    for (const e of rotated) {
+      e.style.removeProperty("rotate");
+      e.style.removeProperty("scale");
+    }
+    rotated = [];
+    angle = 0;
+    lastKey = "";
+    baseW = baseH = 0;
+    reclip();
+  }
+
   function rotate(step) {
-    const el = viewerMedia();
-    if (!el) return;
-    if (el.src !== lastSrc) { reclip(); angle = 0; lastSrc = el.src; }
+    const group = viewerStack();
+    if (!group.length) return;
+    const el = group[0];
+    const key = el.currentSrc || el.src || "";
+    if (rotated.length && (rotated[0] !== el || key !== lastKey)) resetRotation();
+    lastKey = key;
+    for (const e of rotated) {
+      if (!group.includes(e)) { e.style.removeProperty("rotate"); e.style.removeProperty("scale"); }
+    }
+    if (angle === 0) {                         // remember the upright on-screen size
+      const r = el.getBoundingClientRect();
+      baseW = r.width; baseH = r.height;
+    }
     angle = (angle + step + 360) % 360;
     const sideways = angle % 180 !== 0;
-    const w = el.offsetWidth, h = el.offsetHeight;
-    const s = sideways
-      ? Math.min(innerHeight * 0.85 / w, innerWidth * 0.85 / h, 1.5)
+    const s = sideways && baseW && baseH
+      ? Math.min(innerHeight * 0.8 / baseW, innerWidth * 0.85 / baseH, 1.5)
       : 1;
-    if (sideways) unclip(el); else reclip();
-    el.style.rotate = angle + "deg";
-    el.style.scale = String(s);
+    for (const g of group) {
+      if (sideways) unclip(g);
+      g.style.rotate = angle + "deg";
+      g.style.scale = String(s);
+    }
+    if (!sideways) reclip();
+    rotated = group;
   }
 
   document.addEventListener("keydown", (e) => {
@@ -101,15 +139,20 @@
     const t = e.target;
     if (t instanceof HTMLElement &&
         (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
-    if (!viewerMedia()) return;
+    if (!viewerStack().length) return;
     e.preventDefault();
     rotate(e.shiftKey ? -90 : 90);
   }, true);
 
   setInterval(() => {
     if (document.hidden) return;
-    const v = viewerMedia();
-    btn.style.display = v ? "block" : "none";
-    if (!v && saved.size) reclip();
+    const g = viewerStack();
+    btn.style.display = g.length ? "block" : "none";
+    if (!g.length) {
+      if (rotated.length || saved.size) resetRotation();          // viewer closed
+    } else if (rotated.length &&
+               (rotated[0] !== g[0] || (g[0].currentSrc || g[0].src || "") !== lastKey)) {
+      resetRotation();                                             // switched image
+    }
   }, 1000);
 })();
